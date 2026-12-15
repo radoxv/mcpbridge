@@ -13,8 +13,8 @@ indirect = "none"
 
 [bind]
 code = [
-  "mcpbridge.v", "session.v", "tools.v", "dispatch.v", "stdio.v",
-  "mcpbridge_test.v", "mcpbridge_laws_test.v",
+  "mcpbridge.v", "session.v", "tools.v", "dispatch.v", "stdio.v", "mcpbridge_test.v",
+  "mcpbridge_laws_test.v",
 ]
 
 [cases.valid-lifecycle-and-sensor-latest-call]
@@ -206,3 +206,9 @@ then.rpc_code = 0
 then.bool_output = true
 then.bool_secondary = true
 then.text_output = "[REDACTED]"
+
+[approval]
+behavior_ref = "dr2b:5a36c63846d7"
+assurance_ref = "dr2a:8ebb9b76f7ca"
+by = "Lukasz Radkiewicz"
+at = 2026-12-15T22:09:20Z
