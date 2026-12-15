@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Private Security Vulnerability Report
+    url: 'https://github.com/radoxv/mcpbridge/security/advisories/new'
+    about: Report suspected security vulnerabilities privately.
+  - name: Documentation & Support Guide
+    url: 'https://github.com/radoxv/.github/blob/main/SUPPORT.md'
+    about: Check the project docs and local diagnostic commands.
+  - name: Sponsor
+    url: https://github.com/sponsors/rad-ox
+    about: Support project maintenance.

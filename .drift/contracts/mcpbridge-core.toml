@@ -1,0 +1,208 @@
+drift = "0.3"
+id = "mcpbridge-core"
+intent = "Verify explicit-authority MCP 2025-11-25 stdio read-only tool bridge over ai.toolcall and schemabridge: strict initialize handshake and capability advertisement, zero handler calls on unauthorized/invalid-schema/revoked/premature requests, typed RequestId non-aliasing and duplicate-key rejection, untrusted ai.UntrustedBytes data/control separation, JSON-RPC vs MCP isError separation, live concurrent cancellation and max_inflight slot release, error-atomic buffer/frame/depth bounds, and quiescent close/teardown."
+
+[use]
+profile = "mcpbridge-api@1"
+
+[scope]
+surface = "mcpbridge"
+writes = ["dst"]
+reads = []
+indirect = "none"
+
+[bind]
+code = [
+  "mcpbridge.v", "session.v", "tools.v", "dispatch.v", "stdio.v",
+  "mcpbridge_test.v", "mcpbridge_laws_test.v",
+]
+
+[cases.valid-lifecycle-and-sensor-latest-call]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "valid_lifecycle"
+when.protocol_version = "2025-11-25"
+then.ok = true
+then.error_code = ""
+then.rpc_code = 0
+then.handler_calls = 1
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "sensor.latest|2025-11-25"
+
+[cases.unauthorized-tool-zero-handler-calls]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "unauthorized_tool"
+when.method = "tools/call"
+then.ok = true
+then.error_code = ""
+then.rpc_code = -32001
+then.handler_calls = 0
+then.bool_output = true
+
+[cases.invalid-args-schema-zero-handler-calls]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "invalid_args_schema"
+when.method = "tools/call"
+then.ok = true
+then.error_code = ""
+then.rpc_code = -32602
+then.handler_calls = 0
+then.bool_output = true
+
+[cases.revoked-capability-zero-handler-calls]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "revoked_capability"
+when.method = "tools/call"
+then.ok = true
+then.error_code = ""
+then.rpc_code = -32001
+then.handler_calls = 0
+then.bool_output = true
+
+[cases.premature-operational-call-rejected]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "premature_call"
+when.method = "tools/call"
+then.ok = true
+then.error_code = ""
+then.rpc_code = -32002
+then.handler_calls = 0
+then.bool_output = true
+
+[cases.initialize-rejects-bad-version-and-unknown-options]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "initialize_rejections"
+when.protocol_version = "2024-11-05"
+then.ok = true
+then.error_code = ""
+then.rpc_code = -32602
+then.handler_calls = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.concurrent-cancellation-frees-inflight-slot]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "concurrent_cancellation"
+when.limit = 1
+then.ok = true
+then.error_code = "268008"
+then.rpc_code = -32800
+then.handler_calls = 2
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.notification-produces-zero-bytes]
+at = ["unit"]
+writes = []
+when.operation = "notification_zero_bytes"
+when.method = "notifications/initialized"
+then.ok = true
+then.error_code = ""
+then.rpc_code = 0
+then.handler_calls = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.typed-request-id-non-aliasing-and-rejects-null-float]
+at = ["unit"]
+writes = []
+when.operation = "typed_request_id"
+when.flag = true
+then.ok = false
+then.error_code = "268015"
+then.category = "invalid_input"
+then.handler_calls = 0
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "268004"
+
+[cases.untrusted-sensor-payload-no-followup]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "untrusted_payload_isolation"
+when.method = "tools/call"
+then.ok = true
+then.error_code = ""
+then.rpc_code = 0
+then.handler_calls = 1
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "tool_output"
+
+[cases.tool-execution-error-separated-from-protocol-error]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "tool_execution_error"
+when.method = "tools/call"
+then.ok = true
+then.error_code = ""
+then.rpc_code = 0
+then.handler_calls = 1
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.buffer-short-by-one-byte-atomic]
+at = ["unit"]
+writes = []
+when.operation = "buffer_short_by_one"
+when.method = "tools/call"
+then.ok = false
+then.error_code = "268007"
+then.category = "limit_exceeded"
+then.handler_calls = 2
+then.bool_output = true
+
+[cases.frame-size-and-depth-limits-enforced-before-dispatch]
+at = ["unit"]
+writes = []
+when.operation = "frame_and_depth_limits"
+when.limit = 4
+then.ok = false
+then.error_code = "268006"
+then.category = "limit_exceeded"
+then.handler_calls = 0
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "268005"
+
+[cases.quiescent-close-drains-active-callbacks]
+at = ["unit"]
+writes = []
+when.operation = "quiescent_close"
+when.limit = 2
+then.ok = false
+then.error_code = "268003"
+then.category = "closed"
+then.rpc_code = -32800
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.output-provenance-digest-and-schema-enforced]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "output_provenance_enforcement"
+when.method = "tools/call"
+then.ok = true
+then.error_code = ""
+then.rpc_code = -32603
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.stdio-framing-separates-stdout-and-redacted-stderr]
+at = ["unit"]
+writes = ["dst"]
+when.operation = "stdio_separation"
+when.method = "ping"
+then.ok = true
+then.error_code = "268004"
+then.rpc_code = 0
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "[REDACTED]"
