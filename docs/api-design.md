@@ -55,7 +55,10 @@ pub fn (mut s Server) destroy()
    - Concurrency admission rejection (`err_inflight_limit`,
      `err_duplicate_request_id`).
    - Output buffer shortage (`err_buffer_too_small`) measured atomically before
-     writing any byte to `dst`.
+     writing any byte to `dst`. For `initialize`, capacity is measured before
+     advancing session phase (phase-atomic); for `tools/call`, capacity is
+     measured after `host.call_fn` returns its payload (`dst` remains untouched,
+     while the host invocation itself has already executed).
 2. **JSON-RPC 2.0 Protocol Errors (`{"jsonrpc":"2.0","id":...,"error":{"code":...,"message":"..."}}`):**
    - `rpc_invalid_request` (`-32600`): duplicate `initialize` or notification
      method sent with an `id`.
@@ -102,6 +105,15 @@ pub fn (mut s Server) destroy()
   `notifications/cancelled` over stdio, read frames on one reader loop with
   `read_frame_into`, dispatch `notifications/cancelled` inline, and run slow
   `tools/call` frames on worker threads writing replies via `write_frame`.
+  `read_frame_into` bounds per-call discard on oversized lines (resuming until
+  `\n` on subsequent calls so tail bytes can never be smuggled) and enters a
+  terminal desynchronized state (`err_io_failed`) on mid-frame read I/O errors;
+  similarly `write_frame` enters a terminal output desynchronized state
+  (`err_io_failed`) if `write_fn` fails after emitting partial frame bytes
+  (already-transmitted bytes cannot be rolled back). `serve_once` validates
+  `Server` liveness and `Context` cancellation/deadline before reading from
+  stdin (`err_uninitialized`, `err_canceled`, `err_deadline_exceeded`,
+  `err_closed` are terminal for a serve loop and leave input unconsumed).
 
 ## Protocol Profile & Platform Notes
 

@@ -206,15 +206,12 @@ fn handle_initialize_request(mut st ServerState, id RequestId, has_params bool, 
 	if !has_params {
 		return emit_rpc_error_into(id, rpc_invalid_params, 'initialize requires params', mut dst)
 	}
-	mut init_invalid := false
-	mut init_err_msg := ''
-	validate_initialize_params(params, st.cfg.protocol_version) or {
-		init_invalid = true
-		init_err_msg = err.msg()
-		errors.destroy_error(err)
-	}
-	if init_invalid {
-		return emit_rpc_error_into(id, rpc_invalid_params, init_err_msg, mut dst)
+	if _ := validate_initialize_params(params, st.cfg.protocol_version) {
+	} else {
+		defer {
+			errors.destroy_error(err)
+		}
+		return emit_rpc_error_into(id, rpc_invalid_params, err.msg(), mut dst)
 	}
 
 	// Pass 1: measure exact response before mutating session phase (atomic on err_buffer_too_small).

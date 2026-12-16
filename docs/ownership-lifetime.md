@@ -42,15 +42,18 @@ Destroy consumers before borrowed providers:
 - **Cancel-handle liveness (`cancel_refs`):** before invoking
   `bctx.Cancel.cancel()` outside `st.mtx`, the canceller increments
   `slot.cancel_refs` under `st.mtx`. `release_inflight_slot` marks
-  `slot.active = false` and waits until `slot.cancel_refs == 0` before calling
-  `child_cancel.close()` and letting `child_ctx.destroy()` free `ContextState`.
+  `slot.releasing = true` (keeping `slot.active = true` so neither new
+  acquirers nor cancellers touch the slot) and waits until
+  `slot.cancel_refs == 0` before clearing the slot, calling
+  `child_cancel.close()`, and letting `child_ctx.destroy()` free `ContextState`.
 - **Quiescent `close()` / `destroy()`:** sets `st.closing = true` and
   `st.phase = .closed`, cancels all active slots, and waits until all
-  `active_handlers`, `close_waiters`, and `cancel_refs` drain to `0` before
-  clearing `st.host` and freeing `ServerState`. External `destroy()` is
-  single-owner teardown: callers must not invoke `handle_into`/`cancel`
-  concurrently with an external `destroy()` or run two external `destroy()`
-  calls simultaneously.
+  `active_handlers`, `close_waiters` (including already-entered
+  `request_close()` calls), and `cancel_refs` drain to `0` before clearing
+  `st.host` and freeing `ServerState`. External `destroy()` is single-owner
+  teardown: callers must not start new `handle_into`/`cancel`/`close`/
+  `request_close` calls concurrently with an external `destroy()` or invoke
+  external `destroy()` from two threads simultaneously.
 - **Re-entrant `close()` / `destroy()` & `request_close()` safety:** if
   `close()` or `destroy()` is called from inside a `HostListFn`/`HostCallFn`
   callback or a server-initiated `bctx.on_cancel` callback on the same thread

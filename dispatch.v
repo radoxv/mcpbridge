@@ -775,6 +775,20 @@ pub fn (mut s Server) handle_into(mut ctx bctx.Context, frame []u8, mut dst []u8
 	}
 
 	// Dispatch requests (has valid typed req_id).
+	// Enforce typed duplicate active RequestId exclusion across ALL request methods (including ping/initialize).
+	st.mtx.lock()
+	if st.closing || st.phase == .closed {
+		st.mtx.unlock()
+		return errors.new_literal(err_closed, .closed, 'server is closed')
+	}
+	for i := 0; i < st.slots.len; i++ {
+		if slot_matches_id(&st.slots[i], req_id) {
+			st.mtx.unlock()
+			return errors.new_literal(err_duplicate_request_id, .conflict, 'duplicate active request id')
+		}
+	}
+	st.mtx.unlock()
+
 	if method == 'notifications/initialized' || method == 'notifications/cancelled' {
 		return emit_rpc_error_into(req_id, rpc_invalid_request, 'notification method must not include id', mut
 			dst)
@@ -829,6 +843,6 @@ pub fn (mut s Server) handle_into(mut ctx bctx.Context, frame []u8, mut dst []u8
 		return handle_tools_list_request(mut st, mut child_ctx, req_id, has_params, params_v, mut
 			dst)
 	}
-	return handle_tools_call_request(mut st, mut child_ctx, acq.call_id, req_id, has_params,
-		params_v, mut dst)
+	return handle_tools_call_request(mut st, mut child_ctx, acq.call_id, req_id, frame.len,
+		has_params, params_v, mut dst)
 }

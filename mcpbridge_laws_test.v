@@ -12,6 +12,19 @@ import sync
 import sync.stdatomic
 import time
 
+fn wait_until_u64_ge(addr &u64, target u64, max_ms int) bool {
+	mut waited_us := 0
+	limit_us := max_ms * 1000
+	for stdatomic.load_u64(addr) < target {
+		if waited_us >= limit_us {
+			return false
+		}
+		time.sleep(500 * time.microsecond)
+		waited_us += 500
+	}
+	return true
+}
+
 struct SlowSensorState {
 mut:
 	entered_count u64
@@ -435,11 +448,15 @@ fn test_law_typed_id_cancellation_isolation_tsan() ! {
 	}
 	assert srv.inflight_count() == 2
 
-	// Duplicate active RequestId "1" rejected while "1" is in flight.
+	// Duplicate active RequestId "1" rejected on tools/call, tools/list, and ping (cross-method exclusion),
+	// leaving dst untouched; non-colliding ID 2 succeeds.
 	mut ctx := bctx.background()
 	mut dst := []u8{len: 2048}
 	defer {
 		unsafe { dst.free() }
+	}
+	for i := 0; i < dst.len; i++ {
+		dst[i] = 0x5c
 	}
 	if _ := srv.handle_into(mut ctx, str_as_bytes(f_str), mut dst) {
 		assert false
@@ -447,6 +464,27 @@ fn test_law_typed_id_cancellation_isolation_tsan() ! {
 		assert errors.code_of(err) == err_duplicate_request_id
 		errors.destroy_error(err)
 	}
+	if _ := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":1,"method":"ping"}'), mut
+		dst)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_request_id
+		errors.destroy_error(err)
+	}
+	if _ := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":"1","method":"tools/list"}'), mut
+		dst)
+	{
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_request_id
+		errors.destroy_error(err)
+	}
+	for i := 0; i < dst.len; i++ {
+		assert dst[i] == 0x5c
+	}
+	assert srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":2,"method":"ping"}'), mut
+		dst)! > 0
 
 	// Cancel string "1" ONLY; integer 1 MUST remain active and succeed!
 	c_res := srv.cancel('1')!
@@ -918,8 +956,10 @@ fn on_cancel_call_cb(user_data voidptr, mut ctx bctx.Context, _ u64, _ string, _
 		reg.close()
 	}
 	stdatomic.store_u64(&h.active, 1)
-	for !ctx.is_done() {
+	mut waited_us := 0
+	for (!ctx.is_done() || stdatomic.load_u64(&h.cb_fired) == 0) && waited_us < 5_000_000 {
 		time.sleep(500 * time.microsecond)
+		waited_us += 500
 	}
 	return HostCallResult{
 		outcome: .canceled
@@ -980,13 +1020,20 @@ fn test_law_sync_on_cancel_callback_close_no_deadlock_tsan() ! {
 		unsafe { free(job) }
 	}
 	th := spawn run_call_worker(mut job)
-	for stdatomic.load_u64(&h.active) == 0 {
-		time.sleep(500 * time.microsecond)
-	}
+	active_ok := wait_until_u64_ge(&h.active, 1, 5000)
 	// Cancel from main thread -> invokes on_cancel_close_cb synchronously -> calls h.srv.close() -> no deadlock!
-	cres := h.srv.cancel('cb-1')!
-	assert cres.found && cres.cancelled
+	mut cancel_ok := true
+	cres := h.srv.cancel('cb-1') or {
+		errors.destroy_error(err)
+		cancel_ok = false
+		CancelResult{}
+	}
+	if !cancel_ok || !cres.cancelled {
+		h.srv.close()
+	}
 	th.wait()
+	assert active_ok && cancel_ok
+	assert cres.found && cres.cancelled
 	assert stdatomic.load_u64(&h.cb_fired) == 1
 	assert h.srv.is_closed()
 	assert job.out.rpc_code == rpc_request_cancelled
@@ -1015,8 +1062,10 @@ fn on_parent_cancel_call_cb(user_data voidptr, mut ctx bctx.Context, _ u64, _ st
 		reg.close()
 	}
 	stdatomic.store_u64(&h.active, 1)
-	for !ctx.is_done() {
+	mut waited_us := 0
+	for (!ctx.is_done() || stdatomic.load_u64(&h.cb_fired) == 0) && waited_us < 5_000_000 {
 		time.sleep(500 * time.microsecond)
+		waited_us += 500
 	}
 	return HostCallResult{
 		outcome: .canceled
@@ -1121,12 +1170,507 @@ fn test_law_parent_ctx_cancel_request_close_no_deadlock_tsan() ! {
 		unsafe { free(job) }
 	}
 	th := spawn run_parent_ctx_worker(mut job)
-	for stdatomic.load_u64(&h.active) == 0 {
-		time.sleep(500 * time.microsecond)
-	}
+	active_ok := wait_until_u64_ge(&h.active, 1, 5000)
 	pcancel.cancel()
 	th.wait()
+	assert active_ok
 	assert stdatomic.load_u64(&h.cb_fired) == 1
 	assert h.srv.is_closed()
 	assert job.out.rpc_code == rpc_request_cancelled
+}
+
+// Law 10: Re-entrant destroy() from inside a synchronous on_cancel callback triggered by
+// request_close() must free ServerState safely without UAF or leak under ASan/LSan + TSan.
+struct ReqCloseDestroyHost {
+mut:
+	srv        Server
+	in_schema  schema.Schema
+	out_schema schema.Schema
+	active     u64
+	cb_fired   u64
+}
+
+fn req_close_destroy_cb(_ int, user_data voidptr) {
+	mut h := unsafe { &ReqCloseDestroyHost(user_data) }
+	stdatomic.add_u64(&h.cb_fired, 1)
+	h.srv.destroy()
+}
+
+fn req_close_list_cb(user_data voidptr, mut ctx bctx.Context, mut dst []ToolDescriptor) !int {
+	ctx.check()!
+	h := unsafe { &ReqCloseDestroyHost(user_data) }
+	dst[0] = ToolDescriptor{
+		name:           'reqclose.probe'
+		description:    'Request close destroy probe'
+		input_schema:   &h.in_schema
+		output_schema:  &h.out_schema
+		schema_options: schemabridge.strict_options(.exact, 16)
+		read_only:      true
+	}
+	return 1
+}
+
+fn req_close_call_cb(user_data voidptr, mut ctx bctx.Context, _ u64, _ string, _ []u8) !HostCallResult {
+	mut h := unsafe { &ReqCloseDestroyHost(user_data) }
+	mut reg := ctx.on_cancel(req_close_destroy_cb, user_data)!
+	defer {
+		reg.close()
+	}
+	stdatomic.store_u64(&h.active, 1)
+	mut waited_us := 0
+	for (!ctx.is_done() || stdatomic.load_u64(&h.cb_fired) == 0) && waited_us < 5_000_000 {
+		// Tight spin once done so worker exits promptly while request_close scans remaining slots.
+		if !ctx.is_done() {
+			time.sleep(100 * time.microsecond)
+			waited_us += 100
+		} else {
+			time.sleep(10 * time.microsecond)
+			waited_us += 10
+		}
+	}
+	return HostCallResult{
+		outcome: .canceled
+	}
+}
+
+fn test_law_request_close_reentrant_destroy_zero_leak_lsan() ! {
+	fields := [
+		schema.FieldSpec{
+			id:          1
+			name:        'ok'
+			kind:        .bool_t
+			requirement: .required
+		},
+	]
+	defer {
+		unsafe { fields.free() }
+	}
+	slim := schema.SchemaLimits{
+		max_fields:     4
+		max_name_bytes: 32
+	}
+	sver := schema.SchemaVersion{
+		major: 1
+	}
+	mut h := &ReqCloseDestroyHost{
+		in_schema:  schema.new_schema('In', sver, fields, slim)!
+		out_schema: schema.new_schema('Out', sver, fields, slim)!
+	}
+	defer {
+		h.in_schema.destroy()
+		h.out_schema.destroy()
+		unsafe { free(h) }
+	}
+	for _ in 0 .. 10 {
+		stdatomic.store_u64(&h.active, 0)
+		stdatomic.store_u64(&h.cb_fired, 0)
+		h.srv = new_server(Config{
+			protocol_version: supported_protocol_version
+			max_frame_bytes:  4096
+			max_depth:        16
+			max_inflight:     4096
+			max_tools:        4
+			server_name:      'rc-srv'
+			server_version:   '0.1.0'
+		}, HostRef{
+			list_fn:   req_close_list_cb
+			call_fn:   req_close_call_cb
+			user_data: voidptr(h)
+		})!
+		law_handshake(mut h.srv)!
+
+		mut job := &CallWorkerJob{
+			srv:   h.srv
+			frame: '{"jsonrpc":"2.0","id":"rc-1","method":"tools/call","params":{"name":"reqclose.probe","arguments":{"ok":true}}}'
+		}
+		th := spawn run_call_worker(mut job)
+		active_ok := wait_until_u64_ge(&h.active, 1, 5000)
+		h.srv.request_close()
+		th.wait()
+		h.srv.destroy()
+		rpc_code := job.out.rpc_code
+		unsafe { free(job) }
+		assert active_ok
+		assert stdatomic.load_u64(&h.cb_fired) == 1
+		assert !h.srv.is_valid()
+		assert rpc_code == rpc_request_cancelled
+	}
+}
+
+// Law 11: Two-way barrier-synchronized overlap of request_close() and external destroy(),
+// cancel() no-op during shutdown drain, and barrier-synchronized concurrent revoke_capability()
+// racing with tools/list + tools/call remain race-free and semantically exact under TSan + LSan.
+struct ReqCloseBarrierHost {
+mut:
+	in_schema  schema.Schema
+	out_schema schema.Schema
+	st_ptr     &ServerState = unsafe { nil }
+	active     u64
+	cb_entered u64
+	dest_seen  u64
+	cb_done    u64
+}
+
+fn req_close_barrier_cb(_ int, user_data voidptr) {
+	mut h := unsafe { &ReqCloseBarrierHost(user_data) }
+	stdatomic.store_u64(&h.cb_entered, 1)
+	// h.st_ptr is unconditionally pinned alive while this callback executes under cancel_refs/close_waiters.
+	if wait_for_external_destroy_active(h.st_ptr, 5000) {
+		stdatomic.store_u64(&h.dest_seen, 1)
+	}
+	stdatomic.store_u64(&h.cb_done, 1)
+}
+
+fn req_close_barrier_list_cb(user_data voidptr, mut ctx bctx.Context, mut dst []ToolDescriptor) !int {
+	ctx.check()!
+	h := unsafe { &ReqCloseBarrierHost(user_data) }
+	dst[0] = ToolDescriptor{
+		name:           'rc.barrier'
+		description:    'Barrier probe'
+		input_schema:   &h.in_schema
+		output_schema:  &h.out_schema
+		schema_options: schemabridge.strict_options(.exact, 16)
+		read_only:      true
+	}
+	return 1
+}
+
+fn req_close_barrier_call_cb(user_data voidptr, mut ctx bctx.Context, _ u64, _ string, _ []u8) !HostCallResult {
+	mut h := unsafe { &ReqCloseBarrierHost(user_data) }
+	mut reg := ctx.on_cancel(req_close_barrier_cb, user_data)!
+	defer {
+		reg.close()
+	}
+	stdatomic.store_u64(&h.active, 1)
+	mut waited_us := 0
+	for (!ctx.is_done() || stdatomic.load_u64(&h.cb_done) == 0) && waited_us < 5_000_000 {
+		if !ctx.is_done() {
+			time.sleep(200 * time.microsecond)
+			waited_us += 200
+		} else {
+			time.sleep(10 * time.microsecond)
+			waited_us += 10
+		}
+	}
+	return HostCallResult{
+		outcome: .canceled
+	}
+}
+
+struct ReqCloseJob {
+mut:
+	srv  Server
+	done u64
+}
+
+fn run_req_close_bg(mut j ReqCloseJob) {
+	j.srv.request_close()
+	stdatomic.store_u64(&j.done, 1)
+}
+
+fn wait_for_external_destroy_active(st &ServerState, max_ms int) bool {
+	mut waited_us := 0
+	limit_us := max_ms * 1000
+	mut s := unsafe { &ServerState(st) }
+	for waited_us < limit_us {
+		s.mtx.lock()
+		active := s.external_destroy_active
+		s.mtx.unlock()
+		if active {
+			return true
+		}
+		time.sleep(200 * time.microsecond)
+		waited_us += 200
+	}
+	return false
+}
+
+struct RevokeStressJob {
+mut:
+	srv          Server
+	frame        string
+	is_list      bool
+	revoked_flag &u64 = unsafe { nil }
+	pre_ready    &u64 = unsafe { nil }
+	saw_pre      u64
+	saw_post     u64
+	errs         u64
+}
+
+fn run_revoke_stress_worker(mut j RevokeStressJob) {
+	mut ctx := bctx.background()
+	mut dst := []u8{len: 8192}
+	defer {
+		unsafe { dst.free() }
+	}
+	jlim := cjson.JsonLimits{
+		max_bytes:        8192
+		max_depth:        16
+		max_tokens:       512
+		max_string_bytes: 4096
+		max_members:      64
+	}
+	mut post_iters := 0
+	mut signaled := false
+	for post_iters < 10 {
+		was_revoked := stdatomic.load_u64(j.revoked_flag) != 0
+		n := j.srv.handle_into(mut ctx, str_as_bytes(j.frame), mut dst) or {
+			errors.destroy_error(err)
+			j.errs++
+			return
+		}
+		if n <= 0 {
+			j.errs++
+			return
+		}
+		mut doc := cjson.parse(dst[..n], jlim, .reject) or {
+			errors.destroy_error(err)
+			j.errs++
+			return
+		}
+		root := doc.root() or {
+			errors.destroy_error(err)
+			doc.destroy()
+			j.errs++
+			return
+		}
+		if j.is_list {
+			res := root.get('result') or {
+				doc.destroy()
+				j.errs++
+				return
+			}
+			tools_v := res.get('tools') or {
+				doc.destroy()
+				j.errs++
+				return
+			}
+			if tools_v.len() == 1 {
+				stdatomic.add_u64(&j.saw_pre, 1)
+				if !signaled {
+					signaled = true
+					stdatomic.add_u64(j.pre_ready, 1)
+				}
+			} else if tools_v.len() == 0 {
+				stdatomic.add_u64(&j.saw_post, 1)
+			} else {
+				doc.destroy()
+				j.errs++
+				return
+			}
+		} else {
+			if root.get('result') != none {
+				stdatomic.add_u64(&j.saw_pre, 1)
+				if !signaled {
+					signaled = true
+					stdatomic.add_u64(j.pre_ready, 1)
+				}
+			} else if eo := root.get('error') {
+				code := eo.get('code') or {
+					doc.destroy()
+					j.errs++
+					return
+				}.as_i64() or {
+					errors.destroy_error(err)
+					doc.destroy()
+					j.errs++
+					return
+				}
+				if code == rpc_unauthorized {
+					stdatomic.add_u64(&j.saw_post, 1)
+				} else {
+					doc.destroy()
+					j.errs++
+					return
+				}
+			} else {
+				doc.destroy()
+				j.errs++
+				return
+			}
+		}
+		doc.destroy()
+		if was_revoked {
+			post_iters++
+		} else {
+			time.sleep(200 * time.microsecond)
+		}
+	}
+}
+
+fn test_law_concurrent_request_close_destroy_and_revoke_tsan() ! {
+	mut mc, mut red := make_law_clock_and_redactor()!
+	defer {
+		mc.destroy()
+		red.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	red_ref := red.ref()!
+
+	// Part A: deterministic barrier-synchronized overlap where request_close() enters first
+	// and is actively inside cancel_all_inflight when main invokes cancel() (no-op) and destroy().
+	b_fields := [
+		schema.FieldSpec{
+			id:          1
+			name:        'ok'
+			kind:        .bool_t
+			requirement: .required
+		},
+	]
+	defer {
+		unsafe { b_fields.free() }
+	}
+	mut bh := &ReqCloseBarrierHost{
+		in_schema:  schema.new_schema('BIn', schema.SchemaVersion{ major: 1 }, b_fields,
+			schema.SchemaLimits{ max_fields: 4, max_name_bytes: 32 })!
+		out_schema: schema.new_schema('BOut', schema.SchemaVersion{ major: 1 }, b_fields,
+			schema.SchemaLimits{ max_fields: 4, max_name_bytes: 32 })!
+	}
+	defer {
+		bh.in_schema.destroy()
+		bh.out_schema.destroy()
+		unsafe { free(bh) }
+	}
+	for _ in 0 .. 5 {
+		stdatomic.store_u64(&bh.active, 0)
+		stdatomic.store_u64(&bh.cb_entered, 0)
+		stdatomic.store_u64(&bh.dest_seen, 0)
+		stdatomic.store_u64(&bh.cb_done, 0)
+		mut srv := new_server(Config{
+			protocol_version: supported_protocol_version
+			max_frame_bytes:  4096
+			max_depth:        16
+			max_inflight:     4096
+			max_tools:        4
+			server_name:      'rc-race'
+			server_version:   '0.1.0'
+		}, HostRef{
+			list_fn:   req_close_barrier_list_cb
+			call_fn:   req_close_barrier_call_cb
+			user_data: voidptr(bh)
+		})!
+		law_handshake(mut srv)!
+		bh.st_ptr = srv.state
+		mut wjob := &CallWorkerJob{
+			srv:   srv
+			frame: '{"jsonrpc":"2.0","id":"rc-race-1","method":"tools/call","params":{"name":"rc.barrier","arguments":{"ok":true}}}'
+		}
+		mut rjob := &ReqCloseJob{
+			srv: srv
+		}
+		tw := spawn run_call_worker(mut wjob)
+		active_ok := wait_until_u64_ge(&bh.active, 1, 5000)
+		tr := spawn run_req_close_bg(mut rjob)
+		entered_ok := wait_until_u64_ge(&bh.cb_entered, 1, 5000)
+		// During closing drain, cancel() must already return {found: false, cancelled: false}.
+		mut cancel_ok := true
+		c_drain := srv.cancel('rc-race-1') or {
+			errors.destroy_error(err)
+			cancel_ok = false
+			CancelResult{}
+		}
+		if entered_ok {
+			// External destroy() sets external_destroy_active while request_close() is inside
+			// cancel_all_inflight; the callback observes external_destroy_active == true directly
+			// while st is pinned alive, then exits so worker exits while request_close() scans
+			// the remaining slots under close_waiters protection.
+			srv.destroy()
+			tr.wait()
+			tw.wait()
+		} else {
+			tr.wait()
+			tw.wait()
+			srv.destroy()
+		}
+		rpc_code := wjob.out.rpc_code
+		r_done := stdatomic.load_u64(&rjob.done)
+		unsafe {
+			free(wjob)
+			free(rjob)
+		}
+		assert active_ok && entered_ok && cancel_ok
+		assert !c_drain.found && !c_drain.cancelled
+		assert stdatomic.load_u64(&bh.dest_seen) == 1
+		assert stdatomic.load_u64(&bh.cb_done) == 1
+		assert r_done == 1
+		assert rpc_code == rpc_request_cancelled
+	}
+
+	// Part B: barrier-synchronized concurrent revoke_capability() racing with tools/list and tools/call under TSan.
+	mut slow := &SlowSensorState{
+		release_all: 1
+	}
+	defer {
+		unsafe { free(slow) }
+	}
+	mut host_b := new_sensor_latest_host(SensorHostConfig{
+		tenant_id:          'tenant-rev-race'
+		subject:            'worker'
+		issuer:             'local-idp'
+		resource_scope:     '/sensors/latest'
+		destination:        'local-sensor'
+		data_class:         .internal
+		max_calls:          512
+		permit_ttl_ns:      60_000_000_000
+		capability_ttl_sec: 3600
+		schema_options:     schemabridge.strict_options(.annotated, 32)
+		clock:              clk
+		redactor:           red_ref
+		read_fn:            slow_sensor_read_cb
+		user_data:          voidptr(slow)
+	})!
+	defer {
+		host_b.destroy()
+	}
+	mut srv_b := new_server(Config{
+		protocol_version: supported_protocol_version
+		max_frame_bytes:  4096
+		max_depth:        16
+		max_inflight:     8
+		max_tools:        4
+		server_name:      'rev-race'
+		server_version:   '0.1.0'
+	}, host_b.host_ref())!
+	defer {
+		srv_b.destroy()
+	}
+	law_handshake(mut srv_b)!
+	mut pre_ready := u64(0)
+	mut revoked_flag := u64(0)
+	mut j_list := &RevokeStressJob{
+		srv:          srv_b
+		frame:        '{"jsonrpc":"2.0","id":"rl","method":"tools/list"}'
+		is_list:      true
+		revoked_flag: &revoked_flag
+		pre_ready:    &pre_ready
+	}
+	mut j_call := &RevokeStressJob{
+		srv:          srv_b
+		frame:        '{"jsonrpc":"2.0","id":"rc","method":"tools/call","params":{"name":"sensor.latest","arguments":{"sensor_id":"sr"}}}'
+		is_list:      false
+		revoked_flag: &revoked_flag
+		pre_ready:    &pre_ready
+	}
+	defer {
+		unsafe {
+			free(j_list)
+			free(j_call)
+		}
+	}
+	tl := spawn run_revoke_stress_worker(mut j_list)
+	tc := spawn run_revoke_stress_worker(mut j_call)
+	pre_ok := wait_until_u64_ge(&pre_ready, 2, 5000)
+	mut revoke_ok := true
+	host_b.revoke_capability() or {
+		errors.destroy_error(err)
+		revoke_ok = false
+	}
+	stdatomic.store_u64(&revoked_flag, 1)
+	tl.wait()
+	tc.wait()
+	assert pre_ok && revoke_ok
+	assert j_list.errs == 0 && j_call.errs == 0
+	assert stdatomic.load_u64(&j_list.saw_pre) > 0 && stdatomic.load_u64(&j_list.saw_post) >= 10
+	assert stdatomic.load_u64(&j_call.saw_pre) > 0 && stdatomic.load_u64(&j_call.saw_post) >= 10
+	assert srv_b.inflight_count() == 0
 }

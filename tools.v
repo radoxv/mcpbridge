@@ -364,7 +364,18 @@ fn parse_and_canonicalize_args(args_view cjson.JsonView, has_args bool, input_sc
 	return canon_len
 }
 
-fn handle_tools_call_request(mut st ServerState, mut child_ctx bctx.Context, call_id u64, id RequestId, has_params bool, params cjson.JsonView, mut dst []u8) !int {
+fn compute_args_scratch_cap(frame_len int, max_frame_bytes int) int {
+	base_len := if frame_len < 256 {
+		256
+	} else if frame_len > max_frame_bytes {
+		max_frame_bytes
+	} else {
+		frame_len
+	}
+	return if base_len > max_int / 2 { max_int } else { base_len * 2 }
+}
+
+fn handle_tools_call_request(mut st ServerState, mut child_ctx bctx.Context, call_id u64, id RequestId, frame_len int, has_params bool, params cjson.JsonView, mut dst []u8) !int {
 	if !has_params {
 		return emit_rpc_error_into(id, rpc_invalid_params, 'tools/call requires params', mut dst)
 	}
@@ -438,13 +449,9 @@ fn handle_tools_call_request(mut st ServerState, mut child_ctx bctx.Context, cal
 	desc := descs[found_idx]
 
 	// Step 2: validate arguments against authoritative codec.schema BEFORE invoking host.call_fn.
-	args_cap := if st.cfg.max_frame_bytes < 256 {
-		512
-	} else if st.cfg.max_frame_bytes > max_int / 2 {
-		st.cfg.max_frame_bytes
-	} else {
-		st.cfg.max_frame_bytes * 2
-	}
+	// Size canonicalization scratch from the actual incoming frame length (bounded by max_frame_bytes)
+	// so large configured max_frame_bytes ceilings cannot cause memory amplification on small requests.
+	args_cap := compute_args_scratch_cap(frame_len, st.cfg.max_frame_bytes)
 	args_jlim := build_json_limits(args_cap, st.cfg.max_depth)
 	mut args_buf := []u8{len: args_cap}
 	defer {
@@ -775,6 +782,11 @@ fn sensor_host_list_cb(user_data voidptr, mut ctx bctx.Context, mut dst []ToolDe
 	if stdatomic.load_u64(&st.exposed) == 0 {
 		return 0
 	}
+	// Advertise sensor.latest only while the host's read-only capability is live (not revoked or expired).
+	st.cap_reg.check(st.cap_tok, capabilities.right_read, st.resource_scope) or {
+		errors.destroy_error(err)
+		return 0
+	}
 	if dst.len < 1 {
 		return errors.new_literal(err_buffer_too_small, .limit_exceeded, 'tool list buffer too small')
 	}
@@ -799,7 +811,7 @@ fn sensor_host_call_cb(user_data voidptr, mut ctx bctx.Context, call_id u64, too
 			outcome: .unauthorized
 		}
 	}
-	if ctx.cause_code() == bctx.err_canceled {
+	if ctx.cause_code() != 0 {
 		return HostCallResult{
 			outcome: .canceled
 		}

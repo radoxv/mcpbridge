@@ -15,6 +15,8 @@ Explicit-authority MCP `2025-11-25` stdio read-only tool bridge over
   `docs/contract.md`.
 - **V compiler or `vlib` bugs:** follow the
   [upstream V guide](https://github.com/radoxv/.github/blob/main/docs/upstream-v.md).
+- **Evidence & release claims:** verify completion and release claims against
+  fresh receipts using [`Assertide`](https://github.com/rad-ox/assertide).
 
 ## Hard invariants
 
@@ -44,8 +46,9 @@ Explicit-authority MCP `2025-11-25` stdio read-only tool bridge over
     reject `null`, floats (`1.5`, `1.0`, `1e0`, `-0`), booleans, containers,
     and duplicate JSON keys.
   - Notifications produce `0` response bytes (`dst` untouched).
-  - Enforce `max_frame_bytes`, `max_depth`, and `dst.len` atomically before
-    dispatch or writing any byte to `dst`.
+  - Enforce `max_frame_bytes` and `max_depth` atomically before dispatch, and
+    enforce `dst.len` atomically before writing any byte to `dst` (and before
+    advancing session phase on `initialize`).
   - Keep protocol stdout serialized newline-delimited JSON-RPC only; route
     redacted diagnostics solely to stderr via `observe.logs`.
 - **Concurrency & `-gc none` safety:**
