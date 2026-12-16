@@ -33,7 +33,7 @@ pub fn (s StdioStreams) is_valid() bool {
 // retrying on EINTR so interactive pipe clients receive partial frames immediately without
 // waiting for a full stdio buffer or EOF. Returns 0 on clean EOF, err_io_failed on error.
 pub fn fd_read_bytes(fd int, mut dst []u8) !int {
-	if fd < 0 {
+	if fd < 0 || i64(fd) > i64(max_i32) {
 		return errors.new_literal(err_io_failed, .invalid_input, 'invalid file descriptor')
 	}
 	if dst.len == 0 {
@@ -60,7 +60,7 @@ pub fn fd_read_bytes(fd int, mut dst []u8) !int {
 
 // fd_write_bytes performs an unbuffered write of data to file descriptor fd, retrying on EINTR.
 pub fn fd_write_bytes(fd int, data []u8) !int {
-	if fd < 0 {
+	if fd < 0 || i64(fd) > i64(max_i32) {
 		return errors.new_literal(err_io_failed, .invalid_input, 'invalid file descriptor')
 	}
 	if data.len == 0 {
@@ -196,6 +196,29 @@ fn format_i64_into(v i64, mut dst []u8, pos int, limit int) int {
 	return append_bytes_clamped(mut dst, pos, limit, unsafe { (&u8(&tmp[0])).vbytes(n) })
 }
 
+fn format_u64_into(v u64, mut dst []u8, pos int, limit int) int {
+	mut tmp := [24]u8{}
+	mut n := 0
+	if v == 0 {
+		tmp[0] = `0`
+		n = 1
+	} else {
+		mut d := [24]u8{}
+		mut dn := 0
+		mut cur := v
+		for cur > 0 {
+			d[dn] = `0` + u8(cur % 10)
+			dn++
+			cur /= 10
+		}
+		for i := 0; i < dn; i++ {
+			tmp[i] = d[dn - 1 - i]
+		}
+		n = dn
+	}
+	return append_bytes_clamped(mut dst, pos, limit, unsafe { (&u8(&tmp[0])).vbytes(n) })
+}
+
 fn stderr_log_write_cb(user_data voidptr, rec logs.LogRecordView) ! {
 	if user_data == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized stderr sink')
@@ -226,7 +249,7 @@ fn stderr_log_write_cb(user_data voidptr, rec logs.LogRecordView) ! {
 				p = format_i64_into(av.int_val, mut st.line_buf, p, limit)
 			}
 			.uint_val {
-				p = format_i64_into(i64(av.uint_val), mut st.line_buf, p, limit)
+				p = format_u64_into(av.uint_val, mut st.line_buf, p, limit)
 			}
 			.bool_val {
 				p = append_bytes_clamped(mut st.line_buf, p, limit, str_as_bytes(if av.bool_val {
@@ -321,17 +344,20 @@ pub:
 
 struct StdioState {
 mut:
-	read_mtx   &sync.Mutex = unsafe { nil }
-	write_mtx  &sync.Mutex = unsafe { nil }
-	cfg        StdioConfig
-	has_logger bool
-	logger     logs.Logger
-	in_buf     []u8
-	out_buf    []u8
-	pending    []u8
-	pend_start int
-	pend_end   int
-	eof_seen   bool
+	read_mtx       &sync.Mutex = unsafe { nil }
+	write_mtx      &sync.Mutex = unsafe { nil }
+	cfg            StdioConfig
+	has_logger     bool
+	logger         logs.Logger
+	in_buf         []u8
+	out_buf        []u8
+	pending        []u8
+	pend_start     int
+	pend_end       int
+	eof_seen       bool
+	discarding     bool
+	read_desynced  bool
+	write_desynced bool
 }
 
 // StdioTransport provides bounded newline-delimited JSON-RPC framing with a serialized
@@ -443,12 +469,45 @@ pub fn (mut t StdioTransport) read_frame_into(mut dst []u8) !int {
 	defer {
 		st.read_mtx.unlock()
 	}
+	if st.read_desynced {
+		return errors.new_literal(err_io_failed, .corrupt, 'stdio input stream desynchronized after mid-frame read error')
+	}
+	// Resumable bounded discard for very large or unterminated lines: bounds per-call work
+	// while still resynchronizing cleanly once the line terminator arrives (never smuggling tail bytes).
+	if st.discarding {
+		mut discarded := 0
+		for {
+			rb := read_next_byte_locked(mut st) or {
+				st.read_desynced = true
+				return err
+			}
+			if !rb.ok {
+				st.discarding = false
+				return 0
+			}
+			if rb.b == `\n` {
+				st.discarding = false
+				break
+			}
+			discarded++
+			if discarded >= st.cfg.max_frame_bytes {
+				return errors.new_literal(err_frame_too_large, .limit_exceeded, 'stdio frame exceeds max_frame_bytes')
+			}
+		}
+	}
 
 	mut frame_len := 0
 	mut saw_any := false
+	mut saw_lf := false
 	mut overflow := false
+	mut overflow_discarded := 0
 	for {
-		rb := read_next_byte_locked(mut st)!
+		rb := read_next_byte_locked(mut st) or {
+			if saw_any {
+				st.read_desynced = true
+			}
+			return err
+		}
 		if !rb.ok {
 			if !saw_any {
 				return 0
@@ -457,9 +516,15 @@ pub fn (mut t StdioTransport) read_frame_into(mut dst []u8) !int {
 		}
 		saw_any = true
 		if rb.b == `\n` {
+			saw_lf = true
 			break
 		}
 		if overflow {
+			overflow_discarded++
+			if overflow_discarded >= st.cfg.max_frame_bytes {
+				st.discarding = true
+				return errors.new_literal(err_frame_too_large, .limit_exceeded, 'stdio frame exceeds max_frame_bytes')
+			}
 			continue
 		}
 		if frame_len >= st.in_buf.len {
@@ -472,8 +537,8 @@ pub fn (mut t StdioTransport) read_frame_into(mut dst []u8) !int {
 	if overflow {
 		return errors.new_literal(err_frame_too_large, .limit_exceeded, 'stdio frame exceeds max_frame_bytes')
 	}
-	// Strip single trailing CR from CRLF line endings before applying payload size check.
-	if frame_len > 0 && st.in_buf[frame_len - 1] == `\r` {
+	// Strip single trailing CR from CRLF line endings only when terminated by LF.
+	if saw_lf && frame_len > 0 && st.in_buf[frame_len - 1] == `\r` {
 		frame_len--
 	}
 	if frame_len > st.cfg.max_frame_bytes {
@@ -497,7 +562,9 @@ pub fn (mut t StdioTransport) read_frame_into(mut dst []u8) !int {
 }
 
 // write_frame serializes one newline-delimited JSON-RPC frame to protocol stdout atomically
-// under write_mtx so concurrent responses never interleave.
+// under write_mtx so concurrent responses never interleave. If the underlying write_fn fails
+// after emitting partial frame bytes, marks the output stream terminally desynchronized
+// so subsequent writes fail closed with err_io_failed rather than corrupting framing.
 pub fn (mut t StdioTransport) write_frame(frame []u8) !int {
 	if t.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized stdio transport')
@@ -510,20 +577,39 @@ pub fn (mut t StdioTransport) write_frame(frame []u8) !int {
 		return errors.new_literal(err_frame_too_large, .limit_exceeded, 'output frame exceeds max_response_bytes')
 	}
 	for i := 0; i < frame.len; i++ {
-		if frame[i] == `\n` || frame[i] == `\r` {
-			return errors.new_literal(err_invalid_frame, .invalid_input, 'embedded newline forbidden in stdio frame')
+		if frame[i] == `\n` || frame[i] == `\r` || frame[i] == 0 {
+			return errors.new_literal(err_invalid_frame, .invalid_input, 'embedded newline or nul forbidden in stdio frame')
 		}
 	}
 	st.write_mtx.lock()
 	defer {
 		st.write_mtx.unlock()
 	}
+	if st.write_desynced {
+		return errors.new_literal(err_io_failed, .corrupt, 'stdio output stream desynchronized after partial write failure')
+	}
 	for i := 0; i < frame.len; i++ {
 		st.out_buf[i] = frame[i]
 	}
 	st.out_buf[frame.len] = `\n`
 	total := frame.len + 1
-	write_all_stream(st.cfg.streams.write_fn, st.cfg.streams.write_data, st.out_buf[..total])!
+	mut off := 0
+	for off < total {
+		n := st.cfg.streams.write_fn(st.cfg.streams.write_data, st.out_buf[off..total]) or {
+			errors.destroy_error(err)
+			if off > 0 {
+				st.write_desynced = true
+			}
+			return errors.new_literal(err_io_failed, .unavailable, 'stream write failed')
+		}
+		if n <= 0 || n > total - off {
+			if off > 0 {
+				st.write_desynced = true
+			}
+			return errors.new_literal(err_io_failed, .unavailable, 'invalid stream write count')
+		}
+		off += n
+	}
 	return total
 }
 
@@ -532,6 +618,13 @@ pub fn (mut t StdioTransport) write_frame(frame []u8) !int {
 pub fn (mut t StdioTransport) serve_once(mut ctx bctx.Context, mut srv Server) !ServeStep {
 	if t.state == unsafe { nil } {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized stdio transport')
+	}
+	if !srv.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized server')
+	}
+	check_caller_ctx(&ctx)!
+	if srv.is_closed() {
+		return errors.new_literal(err_closed, .closed, 'server is closed')
 	}
 	mut st := t.state
 	mut frame_buf := []u8{len: st.cfg.max_frame_bytes}

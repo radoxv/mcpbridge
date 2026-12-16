@@ -593,6 +593,13 @@ fn cancel_typed_state(mut st ServerState, id RequestId) CancelResult {
 	tid := sync.thread_id()
 
 	st.mtx.lock()
+	if st.closing || st.phase == .closed {
+		st.mtx.unlock()
+		return CancelResult{
+			cancelled: false
+			found:     false
+		}
+	}
 	for i := 0; i < st.slots.len; i++ {
 		if slot_matches_id(&st.slots[i], id) {
 			matched_idx = i
@@ -709,6 +716,8 @@ pub fn (mut s Server) cancel_typed(id RequestId) !CancelResult {
 // request_close transitions the server to closed and cancels all active in-flight calls
 // without blocking for callback drain. Safe to invoke from any context (including external
 // parent-context bctx.on_cancel callbacks where blocking on callback drain would deadlock).
+// Participates in close_waiters so an external destroy() started after request_close() enters
+// waits for request_close() to exit, and reclaims ServerState if a re-entrant destroy() runs inside.
 pub fn (mut s Server) request_close() {
 	if s.state == unsafe { nil } {
 		return
@@ -717,13 +726,19 @@ pub fn (mut s Server) request_close() {
 	st.mtx.lock()
 	st.closing = true
 	st.phase = .closed
+	st.close_waiters++
 	st.mtx.unlock()
 	cancel_all_inflight(mut st)
 	st.mtx.lock()
+	st.close_waiters--
 	if st.active_handlers == 0 && !any_cancel_refs_locked(st) {
 		st.host = HostRef{}
 	}
+	should_free := try_claim_deferred_free_locked(mut st)
 	st.mtx.unlock()
+	if should_free {
+		free_server_state(st)
+	}
 }
 
 // close marks the server closed, cancels all active in-flight calls, and waits for
@@ -770,10 +785,11 @@ pub fn (mut s Server) close() {
 
 // destroy closes the server, waits for quiescent drain of all active handlers, close waiters,
 // and host/cancel callbacks, clears HostRef, and frees owned state idempotently under -gc none.
-// Single-owner teardown: do not start new handle_into/cancel/close calls concurrently with an
-// external destroy(), do not invoke external destroy() from two threads simultaneously, and do
-// not invoke blocking destroy() from a parent-context on_cancel callback (use request_close()).
-// Safe if invoked re-entrantly from inside a host or server-cancel callback (defers free to exit).
+// Single-owner teardown: do not start new handle_into/cancel/close/request_close calls
+// concurrently with an external destroy(), do not invoke external destroy() from two threads
+// simultaneously, and do not invoke blocking destroy() from a parent-context on_cancel callback
+// (use request_close()). Safe if invoked re-entrantly from inside a host or server-cancel callback
+// (defers free to exit).
 pub fn (mut s Server) destroy() {
 	if s.state == unsafe { nil } {
 		return

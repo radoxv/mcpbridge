@@ -4,6 +4,37 @@ All notable changes to `radoxv/mcpbridge` will be documented in this file.
 
 ## [Unreleased]
 
+- Hardened `Server.request_close()` to track already-entered callers in
+  `close_waiters` and run deferred `ServerState` reclamation on exit, preventing
+  premature state reclamation when `destroy()` runs after `request_close()`
+  enters or re-entrantly from a triggered cancel callback.
+- Hardened `Server.cancel()` / `Server.cancel_typed()` to return
+  `CancelResult{ cancelled: false, found: false }` immediately once closing or
+  closed, matching the documented API contract.
+- Extended duplicate active typed `RequestId` exclusion (`err_duplicate_request_id`)
+  across all request methods (including `ping` and `initialize`) when an
+  operational call with the same typed ID is in flight.
+- Hardened `SensorLatestHost` `tools/list` (`sensor_host_list_cb`) to verify
+  live capability authorization (`CapabilityRegistry.check`) so revoked or
+  expired capabilities immediately stop advertising `sensor.latest` and fail
+  closed at authorization (`-32001`) before argument schema validation, and
+  short-circuited any non-zero context cause (cancellation or deadline) in
+  `sensor_host_call_cb`.
+- Hardened `StdioTransport`: added resumable bounded overflow discard on
+  oversized lines, terminal desynchronization (`err_io_failed`) on mid-frame
+  read I/O errors and partial output write failures, rejection of bare trailing
+  `\r` at EOF and raw NUL bytes in `write_frame`, fail-fast server/context
+  liveness pre-checks in `serve_once`, 64-to-32-bit descriptor bounds checks in
+  `fd_read_bytes`/`fd_write_bytes`, and unsigned `u64` attribute formatting in
+  `StderrSink`.
+- Bounded `tools/call` argument canonicalization scratch buffers from the
+  actual incoming frame length rather than `Config.max_frame_bytes`, and kept
+  `validate_initialize_params` errors alive until after RPC error encoding.
+- Added the `Assertide` reference link to `AGENTS.md`, clarified teardown and
+  stdio/buffer-atomicity semantics in `docs/`, and expanded unit/law regression
+  test coverage across framing, capability expiry/revocation, deadlines,
+  `-gc none` init error paths, and barrier-synchronized concurrency stress.
+
 ## 0.1.0 - 2026-12-15
 
 - Initial release of `radoxv/mcpbridge`: explicit-authority MCP `2025-11-25`

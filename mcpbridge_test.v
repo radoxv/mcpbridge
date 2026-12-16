@@ -10,6 +10,7 @@ import observe
 import observe.logs
 import schemabridge
 import sync.stdatomic
+import time
 
 struct TestSensorState {
 mut:
@@ -1292,5 +1293,1011 @@ fn test_output_verification_rejects_bad_provenance_digest_and_schema() ! {
 		}.as_i64()!
 		assert code == rpc_internal_error
 		d_bad.destroy()
+	}
+}
+
+struct ChunkedStream {
+mut:
+	data        []u8
+	pos         int
+	chunk_sz    int
+	read_cnt    int
+	fill_byte   u8
+	gen_total   int
+	gen_limit   int
+	fail_at     int = -1
+	failed_once bool
+}
+
+fn chunked_read_cb(user_data voidptr, mut dst []u8) !int {
+	mut cs := unsafe { &ChunkedStream(user_data) }
+	cs.read_cnt++
+	if cs.fail_at >= 0 && !cs.failed_once && cs.pos >= cs.fail_at {
+		cs.failed_once = true
+		return errors.new_literal(err_io_failed, .unavailable, 'injected read error')
+	}
+	if cs.gen_limit > 0 {
+		if cs.gen_total >= cs.gen_limit {
+			return 0
+		}
+		rem := cs.gen_limit - cs.gen_total
+		mut take := dst.len
+		if cs.chunk_sz > 0 && cs.chunk_sz < take {
+			take = cs.chunk_sz
+		}
+		if rem < take {
+			take = rem
+		}
+		for i := 0; i < take; i++ {
+			dst[i] = cs.fill_byte
+		}
+		cs.gen_total += take
+		return take
+	}
+	if cs.pos >= cs.data.len {
+		return 0
+	}
+	rem := cs.data.len - cs.pos
+	mut take := dst.len
+	if cs.chunk_sz > 0 && cs.chunk_sz < take {
+		take = cs.chunk_sz
+	}
+	if cs.fail_at >= 0 && !cs.failed_once && cs.pos + take > cs.fail_at {
+		take = cs.fail_at - cs.pos
+	}
+	if rem < take {
+		take = rem
+	}
+	for i := 0; i < take; i++ {
+		dst[i] = cs.data[cs.pos + i]
+	}
+	cs.pos += take
+	return take
+}
+
+struct FaultWriteStream {
+mut:
+	output      []u8
+	out_n       int
+	short_chunk int
+	fail_call   int
+	call_cnt    int
+}
+
+fn fault_write_cb(user_data voidptr, data []u8) !int {
+	mut fw := unsafe { &FaultWriteStream(user_data) }
+	fw.call_cnt++
+	if fw.fail_call > 0 && fw.call_cnt == fw.fail_call {
+		return errors.new_literal(err_io_failed, .unavailable, 'injected write error')
+	}
+	mut take := data.len
+	if fw.short_chunk > 0 && fw.short_chunk < take {
+		take = fw.short_chunk
+	}
+	for i := 0; i < take && fw.out_n < fw.output.len; i++ {
+		fw.output[fw.out_n] = data[i]
+		fw.out_n++
+	}
+	return take
+}
+
+struct DeadlineListHost {
+mut:
+	mc        &bclock.ManualClock = unsafe { nil }
+	in_schema schema.Schema
+	advance   bool
+	calls     int
+}
+
+fn deadline_list_cb(user_data voidptr, mut ctx bctx.Context, mut dst []ToolDescriptor) !int {
+	ctx.check()!
+	mut h := unsafe { &DeadlineListHost(user_data) }
+	if h.advance {
+		h.mc.advance(10 * time.second)!
+	}
+	dst[0] = ToolDescriptor{
+		name:           'deadline.probe'
+		description:    'Deadline probe'
+		input_schema:   &h.in_schema
+		schema_options: schemabridge.strict_options(.exact, 16)
+		read_only:      true
+	}
+	return 1
+}
+
+fn deadline_call_cb(user_data voidptr, mut _ bctx.Context, _ u64, _ string, _ []u8) !HostCallResult {
+	mut h := unsafe { &DeadlineListHost(user_data) }
+	h.calls++
+	return HostCallResult{
+		outcome: .canceled
+	}
+}
+
+fn test_revoked_and_expired_capability_hides_tool_and_denies_before_schema() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut sensor_st := TestSensorState{
+		celsius: 21.0
+		ts_ns:   10
+	}
+	mut host := make_test_host(mc, red_ref, &sensor_st)!
+	defer {
+		host.destroy()
+	}
+	mut srv := new_server(make_default_config(), host.host_ref())!
+	defer {
+		srv.destroy()
+	}
+	mut ctx := bctx.background()
+	mut dst := []u8{len: 8192}
+	defer {
+		unsafe { dst.free() }
+	}
+	do_handshake(mut srv, mut ctx, mut dst)!
+
+	// 1. After capability revocation, tools/list must advertise 0 tools (not stale sensor.latest).
+	host.revoke_capability()!
+	n_list := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":1,"method":"tools/list"}'), mut
+		dst)!
+	mut d_list := cjson.parse(dst[..n_list], unit_json_limits(), .reject)!
+	tools_arr := d_list.root()!.get('result') or { return error('missing result') }.get('tools') or {
+		return error('missing tools')
+	}
+	assert tools_arr.len() == 0
+	d_list.destroy()
+
+	// 2. Invalid arguments after revocation must fail at authorization (-32001), not schema (-32602).
+	bad_args := '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sensor.latest","arguments":{"sensor_id":123}}}'
+	n_call := srv.handle_into(mut ctx, str_as_bytes(bad_args), mut dst)!
+	mut d_call := cjson.parse(dst[..n_call], unit_json_limits(), .reject)!
+	code := d_call.root()!.get('error') or { return error('expected rpc error') }.get('code') or {
+		return error('missing code')
+	}.as_i64()!
+	d_call.destroy()
+	assert code == rpc_unauthorized
+	assert host.handler_call_count() == 0
+
+	// 3. Expired capability (clock advanced past capability_ttl_sec) hides tool and rejects calls with -32001.
+	mut host2 := make_test_host(mc, red_ref, &sensor_st)!
+	defer {
+		host2.destroy()
+	}
+	mut srv2 := new_server(make_default_config(), host2.host_ref())!
+	defer {
+		srv2.destroy()
+	}
+	do_handshake(mut srv2, mut ctx, mut dst)!
+	mc.advance(4000 * time.second)!
+
+	n_list2 := srv2.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":3,"method":"tools/list"}'), mut
+		dst)!
+	mut d_list2 := cjson.parse(dst[..n_list2], unit_json_limits(), .reject)!
+	tools_arr2 := d_list2.root()!.get('result') or { return error('missing result') }.get('tools') or {
+		return error('missing tools')
+	}
+	assert tools_arr2.len() == 0
+	d_list2.destroy()
+
+	valid_call := '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sensor.latest","arguments":{"sensor_id":"s1"}}}'
+	n_call2 := srv2.handle_into(mut ctx, str_as_bytes(valid_call), mut dst)!
+	mut d_call2 := cjson.parse(dst[..n_call2], unit_json_limits(), .reject)!
+	code2 := d_call2.root()!.get('error') or { return error('expected rpc error') }.get('code') or {
+		return error('missing code')
+	}.as_i64()!
+	d_call2.destroy()
+	assert code2 == rpc_unauthorized
+	assert host2.handler_call_count() == 0
+}
+
+fn test_jsonrpc_framing_boundaries_utf8_batch_id_overflow_and_methods() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut sensor_st := TestSensorState{
+		celsius: 18.5
+		ts_ns:   77
+	}
+	mut host := make_test_host(mc, red_ref, &sensor_st)!
+	defer {
+		host.destroy()
+	}
+	mut srv := new_server(Config{
+		protocol_version: supported_protocol_version
+		max_frame_bytes:  max_allowed_frame_bytes
+		max_depth:        16
+		max_inflight:     4
+		max_tools:        8
+		server_name:      'boundary-srv'
+		server_version:   version
+	}, host.host_ref())!
+	defer {
+		srv.destroy()
+	}
+
+	mut ctx := bctx.background()
+	mut dst := []u8{len: 8192}
+	defer {
+		unsafe { dst.free() }
+	}
+
+	// 1. Batch array, LSP Content-Length header, malformed JSON, and requests sent as notifications fail atomically.
+	bad_frames := [
+		'[{"jsonrpc":"2.0","id":1,"method":"ping"}]',
+		'Content-Length: 42',
+		'{"jsonrpc":"2.0","id":1,"method":"ping"',
+		'{"jsonrpc":"1.0","id":1,"method":"ping"}',
+		'{"jsonrpc":"2.0","method":"ping"}',
+		'{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}',
+		'{"jsonrpc":"2.0","method":"tools/list"}',
+		'{"jsonrpc":"2.0","method":"tools/call","params":{"name":"sensor.latest","arguments":{"sensor_id":"s1"}}}',
+		'{"jsonrpc":"2.0","id":1,"method":"ping","extra":true}',
+		'{"jsonrpc":"2.0","id":1,"method":"ping","params":[1,2]}',
+	]
+	defer {
+		unsafe { (&array(&bad_frames)).free() }
+	}
+	for f in bad_frames {
+		fill_sentinel(mut dst, 0xd4)
+		if _ := srv.handle_into(mut ctx, str_as_bytes(f), mut dst) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_frame
+			errors.destroy_error(err)
+		}
+		assert all_sentinel(dst, 0xd4)
+	}
+
+	// 2. Invalid UTF-8 and UTF-8 BOM prefix on otherwise-valid JSON-RPC requests rejected atomically.
+	valid_ping := '{"jsonrpc":"2.0","id":"ok","method":"ping"}'
+	mut bad_utf8 := []u8{cap: valid_ping.len}
+	mut bom_frame := []u8{cap: valid_ping.len + 3}
+	defer {
+		unsafe {
+			bad_utf8.free()
+			bom_frame.free()
+		}
+	}
+	for i := 0; i < valid_ping.len; i++ {
+		bad_utf8 << valid_ping[i]
+	}
+	assert bad_utf8[23] == `o` && bad_utf8[24] == `k`
+	bad_utf8[23] = 0xff
+	bad_utf8[24] = 0xfe
+	bom_frame << u8(0xef)
+	bom_frame << u8(0xbb)
+	bom_frame << u8(0xbf)
+	for i := 0; i < valid_ping.len; i++ {
+		bom_frame << valid_ping[i]
+	}
+	fill_sentinel(mut dst, 0xd5)
+	if _ := srv.handle_into(mut ctx, bad_utf8, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_frame
+		errors.destroy_error(err)
+	}
+	assert all_sentinel(dst, 0xd5)
+	if _ := srv.handle_into(mut ctx, bom_frame, mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_frame
+		errors.destroy_error(err)
+	}
+	assert all_sentinel(dst, 0xd5)
+
+	// 3. Exact i64 extremes round-trip; i64 overflow/underflow IDs rejected atomically.
+	n_max := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":9223372036854775807,"method":"ping"}'), mut
+		dst)!
+	mut d_max := cjson.parse(dst[..n_max], unit_json_limits(), .reject)!
+	assert d_max.root()!.get('id') or { return error('missing id') }.as_i64()! == max_i64
+	d_max.destroy()
+
+	n_min := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":-9223372036854775808,"method":"ping"}'), mut
+		dst)!
+	mut d_min := cjson.parse(dst[..n_min], unit_json_limits(), .reject)!
+	assert d_min.root()!.get('id') or { return error('missing id') }.as_i64()! == i64(-9223372036854775807 - 1)
+	d_min.destroy()
+
+	overflow_ids := [
+		'{"jsonrpc":"2.0","id":9223372036854775808,"method":"ping"}',
+		'{"jsonrpc":"2.0","id":-9223372036854775809,"method":"ping"}',
+		'{"jsonrpc":"2.0","id":"a\\u0000b","method":"ping"}',
+	]
+	defer {
+		unsafe { (&array(&overflow_ids)).free() }
+	}
+	for f in overflow_ids {
+		fill_sentinel(mut dst, 0xd6)
+		if _ := srv.handle_into(mut ctx, str_as_bytes(f), mut dst) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_request_id
+			errors.destroy_error(err)
+		}
+		assert all_sentinel(dst, 0xd6)
+	}
+
+	// 4. Notification methods carrying an id return rpc_invalid_request (-32600).
+	n_bad_notif := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":1,"method":"notifications/initialized"}'), mut
+		dst)!
+	mut d_bn := cjson.parse(dst[..n_bad_notif], unit_json_limits(), .reject)!
+	assert d_bn.root()!.get('error') or { return error('expected error') }.get('code') or {
+		return error('missing code')
+	}.as_i64()! == rpc_invalid_request
+	d_bn.destroy()
+
+	// 5. Unknown method returns -32002 before handshake and -32601 after handshake.
+	n_unk1 := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":2,"method":"resources/list"}'), mut
+		dst)!
+	mut d_u1 := cjson.parse(dst[..n_unk1], unit_json_limits(), .reject)!
+	assert d_u1.root()!.get('error') or { return error('expected error') }.get('code') or {
+		return error('missing code')
+	}.as_i64()! == rpc_server_not_initialized
+	d_u1.destroy()
+
+	do_handshake(mut srv, mut ctx, mut dst)!
+	n_unk2 := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":3,"method":"resources/list"}'), mut
+		dst)!
+	mut d_u2 := cjson.parse(dst[..n_unk2], unit_json_limits(), .reject)!
+	assert d_u2.root()!.get('error') or { return error('expected error') }.get('code') or {
+		return error('missing code')
+	}.as_i64()! == rpc_method_not_found
+	d_u2.destroy()
+
+	// 6. Argument scratch sizing scales with actual frame length (not max_frame_bytes ceiling)
+	// and small tools/call with max_frame_bytes=16MiB succeeds cleanly.
+	assert compute_args_scratch_cap(120, max_allowed_frame_bytes) == 512
+	assert compute_args_scratch_cap(500, 4096) == 1000
+	assert compute_args_scratch_cap(8192, 4096) == 8192
+	n_ok := srv.handle_into(mut ctx, str_as_bytes('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sensor.latest","arguments":{"sensor_id":"s-16m"}}}'), mut
+		dst)!
+	assert n_ok > 0
+	assert host.handler_call_count() == 1
+
+	// 7. Closed server cancel() / cancel_typed() return {cancelled: false, found: false}.
+	srv.close()
+	c_closed_s := srv.cancel('any-id')!
+	assert !c_closed_s.found && !c_closed_s.cancelled
+	c_closed_i := srv.cancel_typed(int_request_id(4))!
+	assert !c_closed_i.found && !c_closed_i.cancelled
+
+	// 8. Deadline exceeded (pre-call and mid-dispatch) rejects with err_deadline_exceeded / rpc_request_cancelled and 0 calls.
+	d_fields := [
+		schema.FieldSpec{
+			id:          1
+			name:        'ok'
+			kind:        .bool_t
+			requirement: .required
+		},
+	]
+	defer {
+		unsafe { d_fields.free() }
+	}
+	mut dh := &DeadlineListHost{
+		mc:        &mc
+		in_schema: schema.new_schema('DIn', schema.SchemaVersion{ major: 1 }, d_fields,
+			schema.SchemaLimits{ max_fields: 4, max_name_bytes: 32 })!
+		advance:   false
+	}
+	defer {
+		dh.in_schema.destroy()
+		unsafe { free(dh) }
+	}
+	mut srv_dl := new_server(make_default_config(), HostRef{
+		list_fn:   deadline_list_cb
+		call_fn:   deadline_call_cb
+		user_data: voidptr(dh)
+	})!
+	defer {
+		srv_dl.destroy()
+	}
+	do_handshake(mut srv_dl, mut ctx, mut dst)!
+
+	mut mroot := bctx.background_with_clock(mc.monotonic_source()!)!
+	now_ns := mc.monotonic_now_ns()
+	mut dl_ctx, mut dl_can := bctx.with_deadline_bounded(mut mroot, now_ns + 5_000_000_000,
+		4, 4)!
+	defer {
+		dl_can.close()
+		dl_ctx.destroy()
+	}
+	// Advance clock during list_fn so mid_cause == err_deadline_exceeded before call_fn runs!
+	dh.advance = true
+	dl_call := '{"jsonrpc":"2.0","id":"dl-1","method":"tools/call","params":{"name":"deadline.probe","arguments":{"ok":true}}}'
+	n_dl := srv_dl.handle_into(mut dl_ctx, str_as_bytes(dl_call), mut dst)!
+	assert dh.calls == 0
+	mut d_dl := cjson.parse(dst[..n_dl], unit_json_limits(), .reject)!
+	dl_err := d_dl.root()!.get('error') or { return error('expected rpc error') }
+	assert dl_err.get('code') or { return error('missing code') }.as_i64()! == rpc_request_cancelled
+	dl_msg := dl_err.get('message') or { return error('missing message') }.as_string()!
+	assert dl_msg == 'request deadline exceeded'
+	unsafe { dl_msg.free() }
+	d_dl.destroy()
+
+	// Subsequent call with already-expired dl_ctx fails atomically with err_deadline_exceeded.
+	fill_sentinel(mut dst, 0xaa)
+	if _ := srv_dl.handle_into(mut dl_ctx, str_as_bytes(dl_call), mut dst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	assert all_sentinel(dst, 0xaa)
+}
+
+fn test_stdio_hardening_split_oversize_bare_cr_nul_serve_once_fd_and_u64_logs() ! {
+	// 1. Split 1-byte-at-a-time CRLF framing across >512B pending buffer boundary.
+	mut split_raw := []u8{cap: 640}
+	defer {
+		unsafe { split_raw.free() }
+	}
+	f1_str := '{"jsonrpc":"2.0","id":1,"method":"ping"}\r\n'
+	f2_str := '{"jsonrpc":"2.0","id":"two","method":"ping"}\n'
+	for _ in 0 .. 14 {
+		for i := 0; i < f1_str.len; i++ {
+			split_raw << f1_str[i]
+		}
+	}
+	for i := 0; i < f2_str.len; i++ {
+		split_raw << f2_str[i]
+	}
+	mut cs_split := ChunkedStream{
+		data:     split_raw
+		chunk_sz: 1
+	}
+	mut sink_mb := TestMemBuf{
+		output: []u8{len: 256}
+	}
+	defer {
+		unsafe { sink_mb.output.free() }
+	}
+	mut tr_split := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    256
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    chunked_read_cb
+			read_data:  voidptr(&cs_split)
+			write_fn:   mock_mem_write_cb
+			write_data: voidptr(&sink_mb)
+		}
+	})!
+	defer {
+		tr_split.destroy()
+	}
+	mut fdst := []u8{len: 256}
+	defer {
+		unsafe { fdst.free() }
+	}
+	for _ in 0 .. 14 {
+		n := tr_split.read_frame_into(mut fdst)!
+		assert n == f1_str.len - 2
+	}
+	assert tr_split.read_frame_into(mut fdst)! == f2_str.len - 1
+	assert tr_split.read_frame_into(mut fdst)! == 0
+
+	// 2. Bare trailing CR at EOF without LF must be rejected with err_invalid_frame.
+	bare_cr := '{"jsonrpc":"2.0","id":1,"method":"ping"}\r'
+	mut bare_mb := TestMemBuf{
+		input:  bare_cr
+		output: []u8{len: 128}
+	}
+	defer {
+		unsafe { bare_mb.output.free() }
+	}
+	mut tr_cr := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    256
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    mock_mem_read_cb
+			read_data:  voidptr(&bare_mb)
+			write_fn:   mock_mem_write_cb
+			write_data: voidptr(&bare_mb)
+		}
+	})!
+	defer {
+		tr_cr.destroy()
+	}
+	fill_sentinel(mut fdst, 0x99)
+	if _ := tr_cr.read_frame_into(mut fdst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_frame
+		errors.destroy_error(err)
+	}
+	assert all_sentinel(fdst, 0x99)
+
+	// 3. Moderately oversized line resyncs cleanly to next valid frame without smuggling.
+	mut over_sync := []u8{cap: 256}
+	defer {
+		unsafe { over_sync.free() }
+	}
+	for _ in 0 .. 80 {
+		over_sync << `x`
+	}
+	over_sync << `\n`
+	ok_after := '{"jsonrpc":"2.0","id":9,"method":"ping"}\n'
+	for i := 0; i < ok_after.len; i++ {
+		over_sync << ok_after[i]
+	}
+	mut cs_over := ChunkedStream{
+		data:     over_sync
+		chunk_sz: 16
+	}
+	mut tr_over := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    64
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    chunked_read_cb
+			read_data:  voidptr(&cs_over)
+			write_fn:   mock_mem_write_cb
+			write_data: voidptr(&sink_mb)
+		}
+	})!
+	defer {
+		tr_over.destroy()
+	}
+	fill_sentinel(mut fdst, 0x88)
+	if _ := tr_over.read_frame_into(mut fdst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_frame_too_large
+		errors.destroy_error(err)
+	}
+	assert all_sentinel(fdst, 0x88)
+	n_next := tr_over.read_frame_into(mut fdst)!
+	assert n_next == ok_after.len - 1
+
+	// 4. Very large LF-terminated line (> 2*max_frame_bytes) resumes bounded discard and resyncs to next valid frame.
+	mut big_lf := []u8{cap: 256}
+	defer {
+		unsafe { big_lf.free() }
+	}
+	for _ in 0 .. 180 {
+		big_lf << `z`
+	}
+	big_lf << `\n`
+	for i := 0; i < ok_after.len; i++ {
+		big_lf << ok_after[i]
+	}
+	mut cs_big_lf := ChunkedStream{
+		data:     big_lf
+		chunk_sz: 32
+	}
+	mut tr_big_lf := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    64
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    chunked_read_cb
+			read_data:  voidptr(&cs_big_lf)
+			write_fn:   mock_mem_write_cb
+			write_data: voidptr(&sink_mb)
+		}
+	})!
+	defer {
+		tr_big_lf.destroy()
+	}
+	fill_sentinel(mut fdst, 0x77)
+	if _ := tr_big_lf.read_frame_into(mut fdst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_frame_too_large
+		errors.destroy_error(err)
+	}
+	assert all_sentinel(fdst, 0x77)
+	// Next call resumes discard up to '\n' and cleanly reads the following valid frame.
+	assert tr_big_lf.read_frame_into(mut fdst)! == ok_after.len - 1
+
+	// 5. Unterminated runaway oversized stream bounds per-call work (<= 192B) and never smuggles tail bytes.
+	mut cs_runaway := ChunkedStream{
+		chunk_sz:  64
+		fill_byte: `a`
+		gen_limit: 1024 * 1024
+	}
+	mut tr_runaway := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    64
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    chunked_read_cb
+			read_data:  voidptr(&cs_runaway)
+			write_fn:   mock_mem_write_cb
+			write_data: voidptr(&sink_mb)
+		}
+	})!
+	defer {
+		tr_runaway.destroy()
+	}
+	if _ := tr_runaway.read_frame_into(mut fdst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_frame_too_large
+		errors.destroy_error(err)
+	}
+	first_gen := cs_runaway.gen_total
+	assert first_gen <= 192
+	// Second call continues bounded discard (<= 128B more) and returns err_frame_too_large, never smuggling bytes.
+	if _ := tr_runaway.read_frame_into(mut fdst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_frame_too_large
+		errors.destroy_error(err)
+	}
+	assert cs_runaway.gen_total - first_gen <= 128
+
+	// 6. Read I/O error at frame start leaves stream aligned; mid-frame read I/O error terminally desyncs input.
+	mut io_data := []u8{cap: 128}
+	defer {
+		unsafe { io_data.free() }
+	}
+	for i := 0; i < ok_after.len; i++ {
+		io_data << ok_after[i]
+	}
+	mut cs_err0 := ChunkedStream{
+		data:     io_data
+		chunk_sz: 64
+		fail_at:  0
+	}
+	mut tr_err0 := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    256
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    chunked_read_cb
+			read_data:  voidptr(&cs_err0)
+			write_fn:   mock_mem_write_cb
+			write_data: voidptr(&sink_mb)
+		}
+	})!
+	defer {
+		tr_err0.destroy()
+	}
+	fill_sentinel(mut fdst, 0x66)
+	if _ := tr_err0.read_frame_into(mut fdst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert all_sentinel(fdst, 0x66)
+	assert tr_err0.read_frame_into(mut fdst)! == ok_after.len - 1
+
+	mut cs_errmid := ChunkedStream{
+		data:     io_data
+		chunk_sz: 64
+		fail_at:  10
+	}
+	mut tr_errmid := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    256
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    chunked_read_cb
+			read_data:  voidptr(&cs_errmid)
+			write_fn:   mock_mem_write_cb
+			write_data: voidptr(&sink_mb)
+		}
+	})!
+	defer {
+		tr_errmid.destroy()
+	}
+	fill_sentinel(mut fdst, 0x55)
+	if _ := tr_errmid.read_frame_into(mut fdst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert all_sentinel(fdst, 0x55)
+	pos_after_mid := cs_errmid.pos
+	if _ := tr_errmid.read_frame_into(mut fdst) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert cs_errmid.pos == pos_after_mid
+
+	// 7. write_frame rejects raw NUL, stays aligned on 0-byte write error, and terminally desyncs after partial write failure.
+	nul_frame := [u8(`{`), `"`, `a`, `"`, `:`, 0, `}`]
+	defer {
+		unsafe { nul_frame.free() }
+	}
+	if _ := tr_over.write_frame(nul_frame) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_frame
+		errors.destroy_error(err)
+	}
+
+	mut fw0 := FaultWriteStream{
+		output:    []u8{len: 256}
+		fail_call: 1
+	}
+	defer {
+		unsafe { fw0.output.free() }
+	}
+	mut tr_fw0 := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    256
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    mock_mem_read_cb
+			read_data:  voidptr(&bare_mb)
+			write_fn:   fault_write_cb
+			write_data: voidptr(&fw0)
+		}
+	})!
+	defer {
+		tr_fw0.destroy()
+	}
+	if _ := tr_fw0.write_frame(str_as_bytes('{"ok":true}')) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert fw0.out_n == 0
+	assert tr_fw0.write_frame(str_as_bytes('{"ok":true}'))! == 12
+
+	mut fw_part := FaultWriteStream{
+		output:      []u8{len: 256}
+		short_chunk: 5
+		fail_call:   2
+	}
+	defer {
+		unsafe { fw_part.output.free() }
+	}
+	mut tr_fw_part := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    256
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    mock_mem_read_cb
+			read_data:  voidptr(&bare_mb)
+			write_fn:   fault_write_cb
+			write_data: voidptr(&fw_part)
+		}
+	})!
+	defer {
+		tr_fw_part.destroy()
+	}
+	if _ := tr_fw_part.write_frame(str_as_bytes('{"ok":true}')) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert fw_part.out_n == 5
+	// Subsequent write_frame must fail closed without appending onto the partial output bytes.
+	if _ := tr_fw_part.write_frame(str_as_bytes('{"next":1}')) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	assert fw_part.out_n == 5
+
+	// 8. serve_once checks cancelled/expired ctx and closed srv BEFORE reading/consuming from stdin.
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut sensor_st := TestSensorState{
+		celsius: 20.0
+		ts_ns:   1
+	}
+	mut host := make_test_host(mc, red_ref, &sensor_st)!
+	defer {
+		host.destroy()
+	}
+	mut srv := new_server(make_default_config(), host.host_ref())!
+	defer {
+		srv.destroy()
+	}
+	mut pre_mb := TestMemBuf{
+		input:  '{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+		output: []u8{len: 256}
+	}
+	defer {
+		unsafe { pre_mb.output.free() }
+	}
+	mut tr_pre := new_stdio_transport(StdioConfig{
+		max_frame_bytes:    256
+		max_response_bytes: 256
+		streams:            StdioStreams{
+			read_fn:    mock_mem_read_cb
+			read_data:  voidptr(&pre_mb)
+			write_fn:   mock_mem_write_cb
+			write_data: voidptr(&pre_mb)
+		}
+	})!
+	defer {
+		tr_pre.destroy()
+	}
+	mut bg := bctx.background()
+	mut cctx, mut ccan := bctx.with_cancel_bounded(mut bg, 2, 2)!
+	defer {
+		ccan.close()
+		cctx.destroy()
+	}
+	ccan.cancel()
+	if _ := tr_pre.serve_once(mut cctx, mut srv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	assert pre_mb.in_pos == 0
+
+	// 8b. Expired deadline context also fails fast in serve_once without consuming stdin.
+	mut mroot2 := bctx.background_with_clock(mc.monotonic_source()!)!
+	mut exp_ctx, mut exp_can := bctx.with_deadline_bounded(mut mroot2, mc.monotonic_now_ns(),
+		2, 2)!
+	defer {
+		exp_can.close()
+		exp_ctx.destroy()
+	}
+	if _ := tr_pre.serve_once(mut exp_ctx, mut srv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	assert pre_mb.in_pos == 0
+
+	srv.close()
+	if _ := tr_pre.serve_once(mut bg, mut srv) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+	assert pre_mb.in_pos == 0
+
+	// 9. StderrSink formats large u64 attributes unsigned (max_u64 must not print as -1).
+	clk := observe.manual_clock_ref(mc)!
+	mut err_mb := TestMemBuf{
+		output: []u8{len: 1024}
+	}
+	defer {
+		unsafe { err_mb.output.free() }
+	}
+	mut sink := new_stderr_sink(mock_mem_write_cb, voidptr(&err_mb), 512)!
+	defer {
+		sink.destroy()
+	}
+	sink_ref := sink.as_log_sink_ref()!
+	mut logger := logs.new_logger(logs.LoggerConfig{
+		target:            'mcpbridge.u64'
+		min_level:         .info
+		max_attrs:         4
+		max_message_bytes: 128
+		overflow:          .truncate
+		redactor:          red_ref
+		clock:             clk
+		sink:              sink_ref
+	})!
+	defer {
+		logger.destroy()
+	}
+	u_attrs := [observe.attr_uint('big', max_u64), observe.attr_uint('zero', u64(0))]
+	defer {
+		unsafe { u_attrs.free() }
+	}
+	logger.info('u64 check', u_attrs)!
+	err_line := unsafe { tos(err_mb.output.data, err_mb.out_n) }
+	assert err_line.contains('big=18446744073709551615')
+	assert err_line.contains('zero=0')
+	assert !err_line.contains('big=-1')
+
+	// 10. fd_read_bytes / fd_write_bytes reject negative and > max_i32 descriptors (preventing i32 narrowing to fd 0/1/2).
+	mut tiny := []u8{len: 4}
+	defer {
+		unsafe { tiny.free() }
+	}
+	if _ := fd_read_bytes(-1, mut tiny) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	if _ := fd_write_bytes(-1, tiny) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_io_failed
+		errors.destroy_error(err)
+	}
+	if sizeof(int) > 4 {
+		overflow_fd := int(i64(1) << 32) + 2
+		if _ := fd_read_bytes(overflow_fd, mut tiny) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_io_failed
+			errors.destroy_error(err)
+		}
+		if _ := fd_write_bytes(overflow_fd, tiny) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_io_failed
+			errors.destroy_error(err)
+		}
+	}
+}
+
+fn test_sensor_host_init_error_paths_zero_leaks() ! {
+	mut mc := make_test_clock()!
+	defer {
+		mc.destroy()
+	}
+	clk := observe.manual_clock_ref(mc)!
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut sensor_st := TestSensorState{
+		celsius: 20.0
+		ts_ns:   1
+	}
+
+	// 1. Trigger capability_ttl_sec overflow AFTER args_schema, result_schema, registry, guard, and cap_reg are initialized.
+	if mut h := new_sensor_latest_host(SensorHostConfig{
+		tenant_id:          'tenant-err'
+		subject:            'reader'
+		issuer:             'local-idp'
+		resource_scope:     '/sensors/latest'
+		destination:        'local-sensor'
+		data_class:         .internal
+		max_calls:          8
+		permit_ttl_ns:      60_000_000_000
+		capability_ttl_sec: max_i64
+		schema_options:     schemabridge.strict_options(.annotated, 32)
+		clock:              clk
+		redactor:           red_ref
+		read_fn:            mock_sensor_read_cb
+		user_data:          voidptr(&sensor_st)
+	}) {
+		h.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// 2. Trigger guard init failure (invalid destination host_pattern) AFTER schemas and registry are initialized.
+	if mut h := new_sensor_latest_host(SensorHostConfig{
+		tenant_id:          'tenant-err'
+		subject:            'reader'
+		issuer:             'local-idp'
+		resource_scope:     '/sensors/latest'
+		destination:        'bad\nhost'
+		data_class:         .internal
+		max_calls:          8
+		permit_ttl_ns:      60_000_000_000
+		capability_ttl_sec: 3600
+		schema_options:     schemabridge.strict_options(.annotated, 32)
+		clock:              clk
+		redactor:           red_ref
+		read_fn:            mock_sensor_read_cb
+		user_data:          voidptr(&sensor_st)
+	}) {
+		h.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
 	}
 }

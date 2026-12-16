@@ -68,5 +68,8 @@ reference `sensor.latest` Host, and newline-delimited stdio framing.
 - `StderrSink`: `new_stderr_sink(...) !StderrSink`, `as_log_sink_ref() !logs.LogSinkRef`,
   `destroy()`
 - `StdioConfig`, `ServeStep`, `StdioTransport`: `new_stdio_transport(...) !StdioTransport`,
-  `read_frame_into(mut dst []u8) !int`, `write_frame(frame []u8) !int`,
-  `serve_once(mut ctx bctx.Context, mut srv Server) !ServeStep`, `destroy()`
+  `read_frame_into(mut dst []u8) !int` (resumable bounded overflow discard on oversized lines;
+  terminal `err_io_failed` on mid-frame read I/O errors),
+  `write_frame(frame []u8) !int` (terminal `err_io_failed` after partial write I/O failure),
+  `serve_once(mut ctx bctx.Context, mut srv Server) !ServeStep` (pre-checks server/context liveness
+  before consuming input), `destroy()`
