@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/mcpbridge` will be documented in this file.
 
-## [Unreleased]
-
+## 0.1.1 - 2026-12-17
 - Hardened `Server.request_close()` to track already-entered callers in
   `close_waiters` and run deferred `ServerState` reclamation on exit, preventing
   premature state reclamation when `destroy()` runs after `request_close()`

@@ -14,7 +14,7 @@ import sync
 import time
 
 // version is the semantic release version of radoxv/mcpbridge matching v.mod.
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 
 // supported_protocol_version is the exact MCP protocol revision negotiated by this bridge.
 pub const supported_protocol_version = '2025-11-25'
