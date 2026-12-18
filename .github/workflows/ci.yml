@@ -17,7 +17,7 @@ jobs:
   ci:
     uses: radoxv/.github/.github/workflows/v-library-ci.yml@4fbeb81f79b3c6e5c6227416cc13dafcedaaaef2 # v1.0.6
     with:
-      v_deps: 'radoxv/base@v0.3.1:base,radoxv/memory@v0.3.2:memory,radoxv/kernels@v0.4.2:kernels,radoxv/codec@v0.3.1:codec,radoxv/collections@v0.3.1:collections,radoxv/tasks@v0.3.1:tasks,radoxv/storage@v0.2.1:storage,radoxv/flow@v0.3.1:flow,radoxv/check@v0.3.1:check,radoxv/bench@v0.4.1:bench,radoxv/state@v0.2.1:state,radoxv/inspect@v0.3.1:inspect,radoxv/observe@v0.3.1:observe,radoxv/search@v0.3.1:search,radoxv/security@v0.2.2:security,radoxv/app@v0.4.1:app,radoxv/tensor@v0.2.1:tensor,radoxv/compute@v0.2.1:compute,radoxv/embedded@v0.3.1:embedded,radoxv/linalg@v0.2.2:linalg,radoxv/ai@v0.3.1:ai,radoxv/schemabridge@v0.1.1:schemabridge'
+      v_deps: 'radoxv/base@v0.3.1:base,radoxv/memory@v0.3.2:memory,radoxv/kernels@v0.4.2:kernels,radoxv/codec@v0.3.1:codec,radoxv/collections@v0.3.1:collections,radoxv/tasks@v0.3.1:tasks,radoxv/storage@v0.2.2:storage,radoxv/flow@v0.3.1:flow,radoxv/check@v0.3.1:check,radoxv/bench@v0.4.2:bench,radoxv/state@v0.2.1:state,radoxv/inspect@v0.4.0:inspect,radoxv/observe@v0.3.1:observe,radoxv/search@v0.3.1:search,radoxv/security@v0.2.2:security,radoxv/app@v0.4.1:app,radoxv/tensor@v0.2.1:tensor,radoxv/compute@v0.2.1:compute,radoxv/embedded@v0.3.1:embedded,radoxv/linalg@v0.2.2:linalg,radoxv/ai@v0.3.1:ai,radoxv/schemabridge@v0.1.1:schemabridge'
       run_ext_probe: true
       run_lsan: true
       run_tsan: true
