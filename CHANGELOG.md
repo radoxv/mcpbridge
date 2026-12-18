@@ -65,3 +65,7 @@ All notable changes to `radoxv/mcpbridge` will be documented in this file.
 - Added DRIFT behaviour contract `.drift/contracts/mcpbridge-core.toml`
   (16 cases), unit/law/TSan test suites, runnable `examples/basic/main.v`, and
   complete repository documentation.
+
+## [Unreleased]
+
+- **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
