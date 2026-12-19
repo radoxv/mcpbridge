@@ -2,38 +2,28 @@
 
 ## Supported Versions
 
-| Version | Supported |
+| Version | Security support |
 | --- | --- |
-| `0.1.x` | Yes |
+| Current default branch (`main`) | Best-effort triage |
+| Latest tagged release (see `v.mod` / Releases) | Security fixes as available |
 
 ## Reporting a Vulnerability
 
-Do not disclose vulnerabilities in public issues, discussions, or pull requests.
-Use one of these private channels:
+Do not disclose vulnerability details in public issues, discussions, or pull requests.
+Use [GitHub Private Vulnerability Reporting](https://github.com/radoxv/mcpbridge/security/advisories/new).
+If private reporting is unavailable, follow the organization-level
+[Security Policy](https://github.com/radoxv/.github/blob/main/SECURITY.md).
 
-1. [GitHub Private Vulnerability Reporting](https://github.com/radoxv/mcpbridge/security/advisories/new).
-2. Email `rad-ox@users.noreply.github.com` with `[SECURITY] mcpbridge` in the subject.
-
-Include the affected version, OS and architecture, V version (`v version`),
+Include the affected version or commit, OS and architecture, V version (`v version`),
 a minimal reproduction, and the impact and conditions needed to trigger it.
+Sanitize attachments and logs before uploading.
 
-## Security Model and Verification
+## Security Model
 
-- **Strict authority boundary.** Credentials, identity translation,
-  `security.capabilities.CapabilityRegistry`, `ai.guard.Guard`, and
-  `ai.toolcall.ToolRegistry` stay exclusively inside the Host behind `HostRef`.
-  Client JSON-RPC parameters can never select or escalate permissions.
-- **Data/control separation.** Tool outputs cross the host boundary as
-  `ai.UntrustedBytes` with verified provenance and SHA-256 digests, and are
-  serialized strictly as data without triggering follow-up actions.
-- **Fail-closed protocol validation.** Duplicate JSON keys, untyped/null/float
-  request IDs, oversized or overly deep frames, premature operational calls
-  before `notifications/initialized`, unknown options/capabilities, and
-  unauthorized tools fail closed with zero handler invocations.
-- **Memory & concurrency safety.** `make lsan` verifies ASan/LSan/UBSan (`0`
-  leaks) under `-gc none`, and `make tsan` verifies concurrent cancellation and
-  quiescent teardown under GCC ThreadSanitizer (`0` data races).
-- **Offline verification.** The Makefile exports
-  `V_C_ERROR_BUG_REPORT_DISABLED=1` and `make bridge-provenance` checks the
-  vendored MIT DRIFT V bridge against
-  `tools/drift/bridges/drift_v/PROVENANCE.sha256`.
+- Verification runs offline with the pinned V toolchain; set
+  `V_C_ERROR_BUG_REPORT_DISABLED=1` for direct V builds so compile snippets
+  are not sent externally.
+- Verify checksums for pinned toolchains, bridges, and release artifacts.
+  Missing or invalid pins, approvals, or evidence fail closed.
+- See [`docs/governance.md`](../docs/governance.md) and
+  [`docs/release.md`](../docs/release.md) for repository controls.
