@@ -26,8 +26,32 @@ read-only Host implementation.
 
 ## Installation
 
-Add `mcpbridge` and its direct dependencies to your `v.mod` (exact tested refs
-and transitive closure live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+Compiler, static-analyzer, and DRIFT baselines are pinned in [`.v-version`](.v-version)
+(**V 0.5.3**), [`tools/v-commit`](tools/v-commit), [`vlint.toml`](vlint.toml),
+[`tools/drift/cli-version`](tools/drift/cli-version), and
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+### Recommended: verified ecosystem BOM bootstrap
+
+`radoxv/mcpbridge` has a 23-module transitive dependency closure. Install the
+exact verified release tarballs from the organization Bill of Materials
+([`ecosystem/versions.json`](https://github.com/radoxv/.github/blob/41fda62f453ea936ca1753de58ae71637ce2e967/ecosystem/versions.json))
+using [`tools/bootstrap_vmodules.py`](https://github.com/radoxv/.github/blob/41fda62f453ea936ca1753de58ae71637ce2e967/tools/bootstrap_vmodules.py)
+(see the [organization distribution guide](https://github.com/radoxv/.github/blob/main/README.md#ecosystem-bill-of-materials-bom-and-clean-room-smoke-test)):
+
+```sh
+git clone https://github.com/radoxv/.github.git radoxv-distribution
+cd radoxv-distribution
+git checkout 41fda62f453ea936ca1753de58ae71637ce2e967
+python3 tools/bootstrap_vmodules.py --bom ecosystem/versions.json \
+  --dest "$PWD/.vmodules-mcpbridge" --modules mcpbridge --source tarball --verify-v
+export VMODULES="$PWD/.vmodules-mcpbridge"
+```
+
+### Manual fallback (`v.mod`)
+
+<details>
+<summary>Direct dependency list for manual <code>v.mod</code> configuration</summary>
 
 ```v
 Module {
@@ -42,8 +66,10 @@ Module {
 }
 ```
 
-For verified multi-module installation from pinned release tarballs, see the
-[organization distribution guide](https://github.com/radoxv/.github/blob/main/README.md#ecosystem-bill-of-materials-bom-and-clean-room-smoke-test).
+Exact tested refs and the full transitive closure live in
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+</details>
 
 ## Quick Start
 
