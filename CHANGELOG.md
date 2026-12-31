@@ -68,6 +68,8 @@ All notable changes to `radoxv/mcpbridge` will be documented in this file.
 
 ## [Unreleased]
 
+- Require 55% line coverage per executable library source file in Linux CI.
+
 
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 - **CI (`v_deps`):** sync pinned dependency refs to v0.2.2 (storage), v0.4.2 (bench), v0.4.0 (inspect).
